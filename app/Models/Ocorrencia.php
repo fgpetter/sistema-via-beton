@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Enums\OcorrenciaStatus;
 use App\Enums\TipoImagemOcorrencia;
+use App\Support\Sdm\ResolverPropriedades;
 use Database\Factories\OcorrenciaFactory;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
@@ -19,6 +20,30 @@ class Ocorrencia extends Model
     use HasFactory;
 
     protected $table = 'ocorrencias';
+
+    // Apenas o importador pode manter a autoria dos campos que ele próprio grava.
+    public bool $importandoPropriedadesSdm = false;
+
+    protected static function booted(): void
+    {
+        static::updating(function (self $ocorrencia): void {
+            if ($ocorrencia->importandoPropriedadesSdm) {
+                return;
+            }
+
+            $rastreio = $ocorrencia->propriedades_sdm_rastreio ?? [];
+            foreach (ResolverPropriedades::CAMPOS as $coluna) {
+                if ($ocorrencia->isDirty($coluna)) {
+                    unset($rastreio['atribuidos'][$coluna]);
+                    $rastreio['manuais'][$coluna] = true;
+                    $ocorrencia->propriedades_sdm_status = 'parcial';
+                }
+            }
+            if ($rastreio !== ($ocorrencia->propriedades_sdm_rastreio ?? [])) {
+                $ocorrencia->propriedades_sdm_rastreio = $rastreio;
+            }
+        });
+    }
 
     /**
      * @var list<string>
@@ -72,6 +97,8 @@ class Ocorrencia extends Model
             'data_chegada' => 'date',
             'data_saida' => 'date',
             'propriedades_sdm_importadas_em' => 'datetime',
+            'propriedades_sdm_tentada_em' => 'datetime',
+            'propriedades_sdm_rastreio' => 'array',
             'ordem_prestador' => 'integer',
         ];
     }

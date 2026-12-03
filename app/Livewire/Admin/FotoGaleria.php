@@ -137,7 +137,16 @@ HTML;
 
         Validator::make(
             ['legenda' => $legenda],
-            ['legenda' => ['nullable', 'string', 'max:254']],
+            ['legenda' => [
+                'bail',
+                'nullable',
+                'string',
+                static function (string $attribute, string $value, \Closure $fail): void {
+                    if (strlen($value) > 65_535) {
+                        $fail('A legenda deve ter no máximo 65.535 bytes.');
+                    }
+                },
+            ]],
         )->validate();
 
         $this->imagemQuery()->findOrFail($imagemId)->update(['legenda' => $legenda]);

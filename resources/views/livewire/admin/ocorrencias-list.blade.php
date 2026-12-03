@@ -67,7 +67,7 @@
                         <input
                             wire:model.live.debounce.300ms="search"
                             class="form-input form-input-sm ps-9"
-                            placeholder="Buscar por título, agência ou responsável"
+                            placeholder="Buscar por ID, título, agência ou responsável"
                             type="text"
                         />
                         <div class="absolute inset-y-0 start-0 flex items-center ps-3 pointer-events-none">

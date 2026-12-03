@@ -12,7 +12,7 @@ return new class extends Migration
     public function up(): void
     {
         Schema::table('ocorrencia_imagens', function (Blueprint $table) {
-            $table->string('legenda')->nullable()->after('path');
+            $table->text('legenda')->nullable()->after('path');
         });
     }
 
