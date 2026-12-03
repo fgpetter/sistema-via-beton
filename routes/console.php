@@ -18,4 +18,11 @@ Schedule::command('ocorrencias:importar-imagens')
 Schedule::command('ocorrencias:importar-propriedades')
     ->everyFourHours()
     ->timezone('America/Sao_Paulo')
-    ->withoutOverlapping();
+    ->withoutOverlapping()
+    ->appendOutputTo(storage_path('logs/importar-propriedades-scheduler.log'));
+
+Schedule::command('ocorrencias:auditar-importacao-sdm')
+    ->hourlyAt(30)
+    ->timezone('America/Sao_Paulo')
+    ->withoutOverlapping()
+    ->appendOutputTo(storage_path('logs/importar-propriedades-scheduler.log'));

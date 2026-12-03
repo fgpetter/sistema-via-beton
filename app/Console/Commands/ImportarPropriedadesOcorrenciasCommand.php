@@ -2,13 +2,14 @@
 
 namespace App\Console\Commands;
 
-use App\Models\Disciplina;
 use App\Models\Ocorrencia;
-use App\Models\ResponsavelEngenharia;
+use App\Support\Sdm\ResolverPropriedades;
 use Illuminate\Console\Command;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 use RuntimeException;
 use stdClass;
 use Throwable;
@@ -17,210 +18,174 @@ class ImportarPropriedadesOcorrenciasCommand extends Command
 {
     protected $signature = 'ocorrencias:importar-propriedades
                             {arquivo? : Caminho do JSON (padrão: temp/ocorrencias.json)}
+                            {--numero=* : Restringe aos números informados, pode repetir}
+                            {--reprocessar : Reavalia inclusive entradas concluídas sem mudança}
                             {--dry-run : Simula sem salvar dados ou marcar ocorrências}';
 
-    protected $description = 'Importa uma única vez as propriedades SDM das ocorrências existentes';
+    protected $description = 'Reconcilia propriedades SDM preservando alterações manuais e registrando pendências';
 
-    private const array CAMPOS = [
-        'gestor_banrisul' => 'responsavel_engenharia_id',
-        'disciplina' => 'disciplina_id',
-        'subdisciplina' => 'subdisciplina_1_id',
-        'subdisciplina_2' => 'subdisciplina_2_id',
-        'subdisciplina_3' => 'subdisciplina_3_id',
-        'subdisciplina_4' => 'subdisciplina_4_id',
-        'subdisciplina_5' => 'subdisciplina_5_id',
-        'subdisciplina_6' => 'subdisciplina_6_id',
-    ];
+    private const string VERSAO = '2';
 
-    public function handle(): int
+    public function handle(ResolverPropriedades $resolver): int
     {
         $arquivo = $this->argument('arquivo') ?? base_path('temp/ocorrencias.json');
         $simular = (bool) $this->option('dry-run');
+        $execucao = (string) Str::uuid();
         $logger = Log::build([
             'driver' => 'single',
             'path' => storage_path('logs/importar-propriedades-ocorrencias.log'),
             'locking' => true,
         ]);
+        $contexto = ['execucao_id' => $execucao, 'versao_importador' => self::VERSAO, 'arquivo' => $arquivo, 'simulacao' => $simular];
+        $logger->info('sdm.importacao.iniciada', $contexto);
 
         try {
-            $ocorrencias = $this->lerOcorrencias($arquivo);
-            $catalogos = $this->carregarCatalogos();
+            // Hash e registros sempre pertencem aos mesmos bytes, mesmo durante uma coleta concorrente.
+            if (! File::isFile($arquivo) || ! File::isReadable($arquivo)) {
+                throw new RuntimeException("Arquivo inexistente ou sem permissão de leitura: {$arquivo}");
+            }
+            $conteudo = File::get($arquivo);
+            $dados = json_decode($conteudo, flags: JSON_THROW_ON_ERROR);
+            if (! $dados instanceof stdClass || ! ($dados->ocorrencias ?? null) instanceof stdClass) {
+                throw new RuntimeException('JSON inválido: esperado objeto ocorrencias.');
+            }
+            $contexto['arquivo_sha256'] = hash('sha256', $conteudo);
+            $ocorrencias = (array) $dados->ocorrencias;
+            $numeros = $this->option('numero');
+            foreach ($numeros as $numero) {
+                if (! preg_match('/^[1-9][0-9]*$/', $numero) || ! array_key_exists($numero, $ocorrencias)) {
+                    throw new RuntimeException("Número inválido ou ausente no JSON: {$numero}");
+                }
+            }
+            if ($numeros !== []) {
+                $ocorrencias = array_intersect_key($ocorrencias, array_flip($numeros));
+            }
+            $catalogos = $resolver->catalogos();
         } catch (Throwable $e) {
             $this->error($e->getMessage());
-            $logger->error($e->getMessage(), ['arquivo' => $arquivo, 'simulacao' => $simular]);
+            $logger->error('sdm.importacao.falhou', $contexto + ['erro' => $e->getMessage()]);
 
             return self::FAILURE;
         }
 
-        $totais = ['processadas' => 0, 'previstas' => 0, 'ja_processadas' => 0, 'nao_encontradas' => 0, 'erros' => 0];
-
+        $totais = ['concluida' => 0, 'parcial' => 0, 'ignorada' => 0, 'nao_encontrada' => 0, 'falhou' => 0];
         foreach ($ocorrencias as $id => $entrada) {
+            $identificacao = $contexto + ['ocorrencia' => $id];
             if (! preg_match('/^[1-9][0-9]*$/', (string) $id)
-                || ! $entrada instanceof stdClass
-                || ! ($entrada->propriedades ?? null) instanceof stdClass) {
-                $this->warn("Ocorrência {$id}: identificador ou estrutura de propriedades inválida.");
-                $totais['erros']++;
+                || ! $entrada instanceof stdClass || ! ($entrada->propriedades ?? null) instanceof stdClass) {
+                $totais['falhou']++;
+                $logger->error('sdm.ocorrencia.invalida', $identificacao);
+                $this->error("Ocorrência {$id}: estrutura inválida.");
 
                 continue;
             }
-
+            $identificacao['propriedades_recebidas'] = array_intersect_key((array) $entrada->propriedades, ResolverPropriedades::CAMPOS);
             try {
-                $resultado = DB::transaction(function () use ($id, $entrada, $catalogos, $simular): array {
+                $hash = hash('sha256', json_encode($entrada->propriedades, JSON_THROW_ON_ERROR));
+                $coleta = ($entrada->coleta ?? null) instanceof stdClass ? (array) $entrada->coleta : [];
+                $identificacao['coleta'] = $coleta;
+                if (isset($coleta['ocorrencia']) && (string) $coleta['ocorrencia'] !== (string) $id) {
+                    throw new RuntimeException('Identidade da captura diverge do número da ocorrência.');
+                }
+                $resultado = DB::transaction(function () use ($id, $entrada, $resolver, $catalogos, $simular, $hash, $coleta, $execucao): array {
                     $ocorrencia = Ocorrencia::query()->lockForUpdate()->find($id);
-
                     if ($ocorrencia === null) {
-                        return ['status' => 'nao_encontradas', 'avisos' => [], 'alteracoes' => []];
+                        return ['status' => 'nao_encontrada'];
                     }
-
-                    // A marcação precisa ser lida sob o mesmo lock usado na atualização.
-                    if ($ocorrencia->propriedades_sdm_importadas_em !== null) {
-                        return ['status' => 'ja_processadas', 'avisos' => [], 'alteracoes' => []];
+                    $anterior = $ocorrencia->propriedades_sdm_rastreio ?? [];
+                    if (! $this->option('reprocessar') && $ocorrencia->propriedades_sdm_status === 'concluida'
+                        && ($anterior['propriedades_sha256'] ?? null) === $hash
+                        && ($anterior['versao_importador'] ?? null) === self::VERSAO) {
+                        return ['status' => 'ignorada'];
                     }
-
-                    [$alteracoes, $avisos] = $this->resolverPropriedades($ocorrencia, $entrada->propriedades, $catalogos);
-
+                    if (isset($coleta['capturada_em'], $anterior['coleta']['capturada_em'])
+                        && Carbon::parse($coleta['capturada_em'])->lt(Carbon::parse($anterior['coleta']['capturada_em']))) {
+                        return ['status' => 'ignorada', 'motivo' => 'captura_antiga'];
+                    }
+                    $resultado = $resolver->resolver($ocorrencia, $entrada->propriedades, $catalogos);
+                    // Uma categoria explicitamente sem propriedades é válida; campos ausentes em outras capturas são pendências.
+                    if (($coleta['sem_propriedades'] ?? false) === true && (array) $entrada->propriedades === []) {
+                        $resultado['status'] = 'concluida';
+                        $resultado['campos'] = [];
+                    }
+                    $resultado['atrasada'] = isset($coleta['capturada_em'])
+                        && Carbon::parse($coleta['capturada_em'])->lt(now()->subHours(8));
                     if (! $simular) {
-                        foreach ($alteracoes as $coluna => $valor) {
+                        $ocorrencia->importandoPropriedadesSdm = true;
+                        foreach ($resultado['alteracoes'] as $coluna => $valor) {
                             $ocorrencia->{$coluna} = $valor;
                         }
-
-                        // Mesmo sem alterações, a primeira entrada válida encerra o processamento.
-                        $ocorrencia->propriedades_sdm_importadas_em = now();
-
+                        $ocorrencia->propriedades_sdm_status = $resultado['status'];
+                        $ocorrencia->propriedades_sdm_tentada_em = now();
+                        $ocorrencia->propriedades_sdm_rastreio = [
+                            'execucao_id' => $execucao,
+                            'versao_importador' => self::VERSAO,
+                            'propriedades_sha256' => $hash,
+                            'coleta' => $coleta,
+                            'campos' => $resultado['campos'],
+                            'atribuidos' => $resultado['atribuidos'],
+                            'manuais' => $resultado['manuais'],
+                        ];
+                        if ($resultado['status'] === 'concluida') {
+                            $ocorrencia->propriedades_sdm_importadas_em = now();
+                        }
                         if (! $ocorrencia->save()) {
                             throw new RuntimeException('Não foi possível salvar a ocorrência.');
                         }
                     }
 
-                    return [
-                        'status' => $simular ? 'previstas' : 'processadas',
-                        'avisos' => $avisos,
-                        'alteracoes' => $alteracoes,
-                    ];
+                    return $resultado;
                 });
             } catch (Throwable $e) {
-                $this->error("Ocorrência {$id}: falha no processamento: {$e->getMessage()}");
-                $totais['erros']++;
+                $totais['falhou']++;
+                $logger->error('sdm.ocorrencia.falhou', $identificacao + ['erro' => $e->getMessage()]);
+                $this->error("Ocorrência {$id}: {$e->getMessage()}");
+                if (! $simular) {
+                    try {
+                        DB::transaction(function () use ($id): void {
+                            $ocorrencia = Ocorrencia::query()->lockForUpdate()->find($id);
+                            if ($ocorrencia !== null) {
+                                $ocorrencia->propriedades_sdm_status = 'falhou';
+                                $ocorrencia->propriedades_sdm_tentada_em = now();
+                                $ocorrencia->saveOrFail();
+                            }
+                        });
+                    } catch (Throwable $falhaRegistro) {
+                        $logger->error('sdm.ocorrencia.falha_ao_registrar_estado', $identificacao + ['erro' => $falhaRegistro->getMessage()]);
+                    }
+                }
 
                 continue;
             }
 
-            // Contabilizar e anunciar somente após a confirmação da transação.
             $totais[$resultado['status']]++;
-
-            foreach ($resultado['avisos'] as $aviso) {
-                $this->warn("Ocorrência {$id}: {$aviso}");
+            $nivel = in_array($resultado['status'], ['parcial', 'nao_encontrada']) ? 'warning' : 'info';
+            $evento = $identificacao + $resultado;
+            // Em simulação, "gravado" deve refletir o banco, e não a proposta.
+            if ($simular) {
+                foreach ($evento['campos'] ?? [] as $campo => $detalhes) {
+                    $evento['campos'][$campo]['gravado'] = $detalhes['anterior'];
+                }
             }
-
-            if ($resultado['status'] === 'nao_encontradas') {
-                $this->warn("Ocorrência {$id}: não encontrada.");
-            } elseif ($resultado['status'] === 'ja_processadas') {
-                $this->line("Ocorrência {$id}: já processada; ignorada.");
-            } else {
-                $campos = implode(', ', array_keys($resultado['alteracoes'])) ?: 'nenhum campo alterado';
-                $acao = $simular ? 'processamento previsto' : 'processamento concluído';
-                $this->info("Ocorrência {$id}: {$acao} ({$campos}).");
+            $logger->log($nivel, 'sdm.ocorrencia.resultado', $evento);
+            if ($resultado['atrasada'] ?? false) {
+                $logger->warning('sdm.alerta.coleta_sem_importacao_por_8h', $identificacao);
+                Log::warning('SDM: captura aguardou mais de 8 horas por reconciliação.', $identificacao);
             }
-        }
-
-        $resumo = ["Processadas: {$totais['processadas']}"];
-
-        if ($simular) {
-            $resumo[] = "Previstas (simulação, sem gravação): {$totais['previstas']}";
-        }
-
-        $resumo[] = "Já processadas: {$totais['ja_processadas']}";
-        $resumo[] = "Não encontradas: {$totais['nao_encontradas']}";
-        $resumo[] = "Erros: {$totais['erros']}";
-
-        foreach ($resumo as $mensagem) {
-            $this->info($mensagem);
-            $logger->info($mensagem);
-        }
-
-        return $totais['erros'] > 0 ? self::FAILURE : self::SUCCESS;
-    }
-
-    private function lerOcorrencias(string $arquivo): stdClass
-    {
-        if (! File::isFile($arquivo) || ! File::isReadable($arquivo)) {
-            throw new RuntimeException("Arquivo inexistente ou sem permissão de leitura: {$arquivo}");
-        }
-
-        $dados = json_decode(File::get($arquivo), flags: JSON_THROW_ON_ERROR);
-
-        if (! $dados instanceof stdClass || ! ($dados->ocorrencias ?? null) instanceof stdClass) {
-            throw new RuntimeException('JSON inválido: a raiz deve conter o objeto ocorrencias.');
-        }
-
-        return $dados->ocorrencias;
-    }
-
-    /**
-     * @return array<string, array<string, list<int>>>
-     */
-    private function carregarCatalogos(): array
-    {
-        $catalogos = ['gestores' => [], 'disciplinas' => [], 'subdisciplinas' => []];
-
-        foreach (ResponsavelEngenharia::withTrashed()->get(['id', 'nome']) as $responsavel) {
-            $catalogos['gestores'][$this->normalizarNome($responsavel->nome)][] = $responsavel->id;
-        }
-
-        foreach (Disciplina::query()->get(['id', 'disciplina', 'subdisciplina']) as $disciplina) {
-            $tipo = $disciplina->subdisciplina ? 'subdisciplinas' : 'disciplinas';
-            $catalogos[$tipo][$this->normalizarNome($disciplina->disciplina)][] = $disciplina->id;
-        }
-
-        return $catalogos;
-    }
-
-    /**
-     * @param  array<string, array<string, list<int>>>  $catalogos
-     * @return array{0: array<string, int>, 1: list<string>}
-     */
-    private function resolverPropriedades(Ocorrencia $ocorrencia, stdClass $propriedades, array $catalogos): array
-    {
-        $alteracoes = [];
-        $avisos = [];
-
-        foreach (self::CAMPOS as $origem => $destino) {
-            $valor = $propriedades->{$origem} ?? null;
-
-            if ($valor === null || (is_string($valor) && trim($valor) === '')) {
-                continue;
-            }
-
-            if (! is_string($valor)) {
-                $avisos[] = "{$origem}: tipo inválido; valor atual preservado.";
-
-                continue;
-            }
-
-            $tipo = match ($origem) {
-                'gestor_banrisul' => 'gestores',
-                'disciplina' => 'disciplinas',
-                default => 'subdisciplinas',
-            };
-            $ids = $catalogos[$tipo][$this->normalizarNome($valor)] ?? [];
-
-            if (count($ids) !== 1) {
-                $motivo = $ids === [] ? 'sem correspondência no catálogo do tipo esperado' : 'correspondência ambígua';
-                $avisos[] = "{$origem}: {$motivo}; valor atual preservado.";
-
-                continue;
-            }
-
-            if ((string) $ocorrencia->{$destino} !== (string) $ids[0]) {
-                $alteracoes[$destino] = $ids[0];
+            $this->line("Ocorrência {$id}: ".($simular ? 'simulação — ' : '').$resultado['status']);
+            foreach ($resultado['campos'] ?? [] as $origem => $campo) {
+                $this->line("  {$origem}: {$campo['status']} (atual=".json_encode($campo['anterior']).'; proposto='.json_encode($campo['proposto']).')');
             }
         }
 
-        return [$alteracoes, $avisos];
-    }
+        $logger->info('sdm.importacao.resumo', $contexto + ['totais' => $totais]);
+        $this->info(json_encode($totais, JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+        if ($totais['parcial'] + $totais['nao_encontrada'] + $totais['falhou'] > 0) {
+            Log::warning('SDM: importação com pendências; consultar log de propriedades.', $contexto + ['totais' => $totais]);
 
-    private function normalizarNome(string $nome): string
-    {
-        return mb_strtolower(trim($nome), 'UTF-8');
+            return self::FAILURE;
+        }
+
+        return self::SUCCESS;
     }
 }
